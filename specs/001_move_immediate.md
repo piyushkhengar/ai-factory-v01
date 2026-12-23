@@ -1,4 +1,6 @@
 # Ticket 001: Implement MOVE.L #imm, Dn (Immediate to Data Register)
+- **Target Architecture:** Motorola 68000 (m68k)
+- **Reference Manual:** M68000 Family Programmer's Reference Manual
 
 ## Objective
 Implement decoding and execution for a 32-bit immediate move into a data register (Dn), updating the N and Z condition flags and clearing V and C.

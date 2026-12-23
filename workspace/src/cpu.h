@@ -1,3 +1,5 @@
+// Motorola 68000 (m68k) minimal CPU state
+
 #ifndef CPU_H
 #define CPU_H
 
