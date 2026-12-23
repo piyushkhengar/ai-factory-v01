@@ -1,0 +1,13 @@
+# Build outputs
+workspace/build/
+
+# Python artifacts
+__pycache__/
+*.pyc
+
+# Factory run logs (keep folder structure)
+runs/*
+!runs/.gitkeep
+
+# macOS clutter
+.DS_Store
