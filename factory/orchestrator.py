@@ -21,27 +21,22 @@ MODEL = "qwen3.8:27b"
 MAX_ATTEMPTS = 5
 TIMEOUT_SEC = 120
 
-# Physical boundary: only these files may be overwritten by the agent.
-ALLOWED_FILES = [
-    WORKSPACE / "src" / "cpu.c",
-    WORKSPACE / "tests" / "test_cpu.c",
-]
+# Physical boundary: only files inside workspace/ (excluding workspace/build/) may be written.
+WORKSPACE_ROOT = WORKSPACE.resolve()
+BUILD_ROOT = (WORKSPACE / "build").resolve()
 
 SYSTEM_PROMPT = """You are a precise C11 systems engineer working inside an automated AI factory.
-You will be given a technical specification, read-only header context, and the current contents of editable files.
+You will be given a technical specification and the current contents of workspace/.
 
-Output ONLY the full updated contents of the files you are editing, wrapped in exact XML-style tags like this:
+Output ONLY the full contents of the files you are creating or editing, wrapped in exact XML-style tags like this:
 
-<file path="workspace/src/cpu.c">
-...complete C file...
-</file>
-
-<file path="workspace/tests/test_cpu.c">
-...complete C file...
+<file path="workspace/src/example.c">
+...complete file...
 </file>
 
 Rules:
-- Only edit workspace/src/cpu.c and workspace/tests/test_cpu.c.
+- You may create or edit any file inside workspace/ (except workspace/build/).
+- Never attempt to modify factory/ or specs/.
 - Follow the spec exactly. Code must compile cleanly with -Wall -Wextra -Werror -std=c11.
 - Do not include markdown code fences (```) inside the <file> tags.
 """
@@ -81,19 +76,19 @@ def call_ollama(messages: list[dict], timeout: float) -> str:
 
 
 def extract_and_apply_files(response: str) -> list[str]:
-    """Parse <file path="...">...</file> blocks and write only allowlisted paths."""
+    """Parse <file path="...">...</file> blocks and write only paths inside workspace/."""
     pattern = re.compile(r'<file\s+path="([^"]+)">\s*(.*?)\s*</file>', re.DOTALL)
-    allowed_rel = {p.relative_to(ROOT).as_posix(): p for p in ALLOWED_FILES}
     updated = []
 
     for rel_path, content in pattern.findall(response):
         rel_path = rel_path.strip()
-        if rel_path not in allowed_rel:
+        target = (ROOT / rel_path).resolve()
+        if not target.is_relative_to(WORKSPACE_ROOT) or target.is_relative_to(BUILD_ROOT):
             print(f"  [guardrail] Ignored out-of-scope file: {rel_path}")
             continue
-        target = allowed_rel[rel_path]
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content.rstrip() + "\n", encoding="utf-8")
-        updated.append(rel_path)
+        updated.append(target.relative_to(ROOT).as_posix())
 
     return updated
 
@@ -164,24 +159,19 @@ def write_summary(
 
 def build_initial_prompt(spec_path: Path) -> str:
     spec = spec_path.read_text(encoding="utf-8")
-    cpu_h = (WORKSPACE / "src" / "cpu.h").read_text(encoding="utf-8")
-    cpu_c = (WORKSPACE / "src" / "cpu.c").read_text(encoding="utf-8")
-    test_c = (WORKSPACE / "tests" / "test_cpu.c").read_text(encoding="utf-8")
+    sections = [f"# Work Order\n{spec}"]
 
-    return f"""# Work Order
-{spec}
+    for path in sorted(WORKSPACE.rglob("*")):
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved.is_relative_to(BUILD_ROOT):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        sections.append(f"# Current {rel}\n{path.read_text(encoding='utf-8')}")
 
-# Read-Only Context: workspace/src/cpu.h
-{cpu_h}
-
-# Current workspace/src/cpu.c
-{cpu_c}
-
-# Current workspace/tests/test_cpu.c
-{test_c}
-
-Implement the specification and add comprehensive unit tests.
-"""
+    sections.append("Implement the specification and add comprehensive unit tests.")
+    return "\n\n".join(sections) + "\n"
 
 
 def main() -> int:
@@ -245,8 +235,8 @@ def main() -> int:
         updated = extract_and_apply_files(response)
         if not updated:
             feedback = (
-                "No valid <file path=\"...\"> blocks found for allowed files "
-                "(workspace/src/cpu.c, workspace/tests/test_cpu.c). Please output the full files using those exact tags."
+                "No valid <file path=\"...\"> blocks found for files inside workspace/. "
+                "Please output the full files using those exact tags."
             )
             print(f"  [parse] {feedback}")
             messages.append({"role": "user", "content": feedback})
