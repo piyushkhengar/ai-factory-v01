@@ -46,6 +46,22 @@ Rules:
 - Do not include markdown code fences (```) inside the <file> tags.
 """
 
+CRITIC_SYSTEM_PROMPT = """You are a strict C11 code reviewer in an automated AI factory.
+You will be given a technical specification and a git diff of changes made to workspace/.
+
+Verify that:
+1. The implementation satisfies every requirement and edge case in the specification.
+2. The unit tests meaningfully cover the specification.
+3. There are no unintended changes, hacks, or missing error/edge-case handling.
+
+Respond starting with either:
+APPROVED: <brief one-line confirmation>
+or:
+CHANGES_REQUESTED:
+- <concise, actionable issue 1>
+- <concise, actionable issue 2>
+"""
+
 
 def call_ollama(messages: list[dict], timeout: float) -> str:
     payload = {
@@ -93,6 +109,59 @@ def run_verify() -> tuple[bool, str]:
     return proc.returncode == 0, output
 
 
+def get_workspace_diff() -> str:
+    proc = subprocess.run(
+        ["git", "diff", "--", "workspace/"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def run_critic(spec_text: str, diff_text: str, timeout: float) -> tuple[bool, str]:
+    """Review the workspace diff against the spec using Ollama."""
+    messages = [
+        {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"# Specification\n{spec_text}\n\n"
+                f"# Git Diff (workspace/)\n```diff\n{diff_text}\n```\n"
+            ),
+        },
+    ]
+    verdict = call_ollama(messages, timeout=timeout).strip()
+    approved = verdict.upper().startswith("APPROVED")
+    return approved, verdict
+
+
+def write_summary(
+    run_dir: Path,
+    *,
+    run_id: str,
+    spec_path: Path,
+    status: str,
+    attempts: int,
+    elapsed_sec: float,
+    updated_files: list[str],
+    critic_verdict: str | None = None,
+) -> None:
+    summary = {
+        "run_id": run_id,
+        "spec": spec_path.relative_to(ROOT).as_posix(),
+        "model": MODEL,
+        "status": status,
+        "attempts": attempts,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "updated_files": updated_files,
+        "critic_verdict": critic_verdict,
+    }
+    (run_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def build_initial_prompt(spec_path: Path) -> str:
     spec = spec_path.read_text(encoding="utf-8")
     cpu_h = (WORKSPACE / "src" / "cpu.h").read_text(encoding="utf-8")
@@ -111,7 +180,7 @@ def build_initial_prompt(spec_path: Path) -> str:
 # Current workspace/tests/test_cpu.c
 {test_c}
 
-Implement the specification and add unit tests covering positive, negative, and zero values for imm.
+Implement the specification and add comprehensive unit tests.
 """
 
 
@@ -132,12 +201,24 @@ def main() -> int:
     ]
 
     start_time = time.monotonic()
+    last_updated: list[str] = []
+    last_critic: str | None = None
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         elapsed = time.monotonic() - start_time
         remaining = TIMEOUT_SEC - elapsed
         if remaining <= 0:
             print(f"\n[STOP] Wall-clock timeout ({TIMEOUT_SEC}s) reached.")
+            write_summary(
+                run_dir,
+                run_id=run_id,
+                spec_path=spec_path,
+                status="timeout",
+                attempts=attempt - 1,
+                elapsed_sec=elapsed,
+                updated_files=last_updated,
+                critic_verdict=last_critic,
+            )
             return 1
 
         print(f"\n--- Attempt {attempt}/{MAX_ATTEMPTS} ---")
@@ -146,6 +227,16 @@ def main() -> int:
         except Exception as exc:
             print(f"[ERROR] Ollama request failed: {exc}")
             (run_dir / f"attempt_{attempt}_error.txt").write_text(str(exc), encoding="utf-8")
+            write_summary(
+                run_dir,
+                run_id=run_id,
+                spec_path=spec_path,
+                status="error",
+                attempts=attempt,
+                elapsed_sec=time.monotonic() - start_time,
+                updated_files=last_updated,
+                critic_verdict=last_critic,
+            )
             return 1
 
         (run_dir / f"attempt_{attempt}_response.txt").write_text(response, encoding="utf-8")
@@ -161,24 +252,80 @@ def main() -> int:
             messages.append({"role": "user", "content": feedback})
             continue
 
+        last_updated = updated
         print(f"  [edit] Updated: {', '.join(updated)}")
         passed, verify_out = run_verify()
         (run_dir / f"attempt_{attempt}_verify.txt").write_text(verify_out, encoding="utf-8")
 
-        if passed:
-            print(f"  [PASS] verify.sh exited 0 on attempt {attempt} ({time.monotonic() - start_time:.1f}s).")
+        if not passed:
+            print("  [FAIL] verify.sh failed. Feeding errors back to model...")
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Verification failed with the following output:\n\n{verify_out}\n\n"
+                    "Fix the issue and return the complete updated <file> blocks."
+                ),
+            })
+            continue
+
+        print(f"  [PASS] verify.sh exited 0 on attempt {attempt}. Running critic review...")
+        remaining = TIMEOUT_SEC - (time.monotonic() - start_time)
+        if remaining <= 0:
+            print(f"\n[STOP] Wall-clock timeout ({TIMEOUT_SEC}s) reached before critic review.")
+            write_summary(
+                run_dir,
+                run_id=run_id,
+                spec_path=spec_path,
+                status="timeout",
+                attempts=attempt,
+                elapsed_sec=time.monotonic() - start_time,
+                updated_files=last_updated,
+                critic_verdict=last_critic,
+            )
+            return 1
+
+        diff_text = get_workspace_diff()
+        spec_text = spec_path.read_text(encoding="utf-8")
+        approved, verdict = run_critic(spec_text, diff_text, timeout=remaining)
+        last_critic = verdict
+        (run_dir / f"attempt_{attempt}_critic.txt").write_text(verdict, encoding="utf-8")
+
+        if approved:
+            elapsed = time.monotonic() - start_time
+            print(f"  [CRITIC] Approved ({elapsed:.1f}s).")
+            write_summary(
+                run_dir,
+                run_id=run_id,
+                spec_path=spec_path,
+                status="passed",
+                attempts=attempt,
+                elapsed_sec=elapsed,
+                updated_files=last_updated,
+                critic_verdict=verdict,
+            )
             print(f"  [logs] Saved to {run_dir.relative_to(ROOT)}")
             return 0
 
-        print("  [FAIL] verify.sh failed. Feeding errors back to model...")
+        print("  [CRITIC] Changes requested. Feeding review back to model...")
         messages.append({
             "role": "user",
             "content": (
-                f"Verification failed with the following output:\n\n{verify_out}\n\n"
-                "Fix the issue and return the complete updated <file> blocks."
+                f"verify.sh passed, but the code review flagged issues:\n\n{verdict}\n\n"
+                "Address the review feedback and return the complete updated <file> blocks."
             ),
         })
 
+    elapsed = time.monotonic() - start_time
+    write_summary(
+        run_dir,
+        run_id=run_id,
+        spec_path=spec_path,
+        status="max_attempts",
+        attempts=MAX_ATTEMPTS,
+        elapsed_sec=elapsed,
+        updated_files=last_updated,
+        critic_verdict=last_critic,
+    )
     print(f"\n[STOP] Reached max attempts ({MAX_ATTEMPTS}). Logs saved to {run_dir.relative_to(ROOT)}")
     return 1
 
