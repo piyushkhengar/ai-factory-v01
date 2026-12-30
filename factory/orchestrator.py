@@ -19,7 +19,7 @@ RUNS_DIR = ROOT / "runs"
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL = "qwen3.8:27b"
 MAX_ATTEMPTS = 5
-TIMEOUT_SEC = 120
+TIMEOUT_SEC = 600
 
 # Physical boundary: only files inside workspace/ (excluding workspace/build/) may be written.
 WORKSPACE_ROOT = WORKSPACE.resolve()
@@ -37,6 +37,7 @@ Output ONLY the full contents of the files you are creating or editing, wrapped 
 Rules:
 - You may create or edit any file inside workspace/ (except workspace/build/).
 - Never attempt to modify factory/ or specs/.
+- Keep modules small and cohesive; when a new feature represents a distinct responsibility or an existing file grows large, split it into separate source and test files and update the build configuration as needed.
 - Follow the spec exactly. Code must compile cleanly with -Wall -Wextra -Werror -std=c11.
 - Do not include markdown code fences (```) inside the <file> tags.
 """
@@ -175,7 +176,7 @@ def build_initial_prompt(spec_path: Path) -> str:
 
 
 def main() -> int:
-    spec_path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SPEC
+    spec_path = (Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SPEC).resolve()
     if not spec_path.exists():
         print(f"Spec not found: {spec_path}")
         return 1
@@ -276,7 +277,22 @@ def main() -> int:
 
         diff_text = get_workspace_diff()
         spec_text = spec_path.read_text(encoding="utf-8")
-        approved, verdict = run_critic(spec_text, diff_text, timeout=remaining)
+        try:
+            approved, verdict = run_critic(spec_text, diff_text, timeout=remaining)
+        except Exception as exc:
+            print(f"[ERROR] Critic request failed: {exc}")
+            (run_dir / f"attempt_{attempt}_critic_error.txt").write_text(str(exc), encoding="utf-8")
+            write_summary(
+                run_dir,
+                run_id=run_id,
+                spec_path=spec_path,
+                status="error",
+                attempts=attempt,
+                elapsed_sec=time.monotonic() - start_time,
+                updated_files=last_updated,
+                critic_verdict=last_critic,
+            )
+            return 1
         last_critic = verdict
         (run_dir / f"attempt_{attempt}_critic.txt").write_text(verdict, encoding="utf-8")
 

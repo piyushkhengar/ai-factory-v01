@@ -45,6 +45,7 @@ Target Architecture: <architecture if applicable>
 Rules:
 - Pick the next sequential 3-digit number based on existing specs.
 - Keep each spec small enough to be implemented and verified in one orchestrator run.
+- Keep modules small and cohesive; when a new feature represents a distinct responsibility or an existing file grows large, specify separate source and test files and update the build configuration as needed.
 - Do not repeat work already covered by existing specs.
 """
 
