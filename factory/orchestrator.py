@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Minimal closed-loop build-test-fix orchestrator for AI Factory v0.1."""
 
+import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -76,28 +78,38 @@ def call_ollama(messages: list[dict], timeout: float) -> str:
     return data["message"]["content"]
 
 
-def extract_and_apply_files(response: str) -> list[str]:
+def extract_and_apply_files(
+    response: str, workspace_root: Path, build_root: Path
+) -> list[str]:
     """Parse <file path="...">...</file> blocks and write only paths inside workspace/."""
     pattern = re.compile(r'<file\s+path="([^"]+)">\s*(.*?)\s*</file>', re.DOTALL)
     updated = []
 
     for rel_path, content in pattern.findall(response):
         rel_path = rel_path.strip()
-        target = (ROOT / rel_path).resolve()
-        if not target.is_relative_to(WORKSPACE_ROOT) or target.is_relative_to(BUILD_ROOT):
+        # Support both "workspace/..." relative to ROOT and paths relative to workspace_root
+        if rel_path.startswith("workspace/"):
+            rel_sub = rel_path[len("workspace/"):]
+        else:
+            rel_sub = rel_path
+        target = (workspace_root / rel_sub).resolve()
+        if not target.is_relative_to(workspace_root) or target.is_relative_to(build_root):
             print(f"  [guardrail] Ignored out-of-scope file: {rel_path}")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content.rstrip() + "\n", encoding="utf-8")
-        updated.append(target.relative_to(ROOT).as_posix())
+        updated.append(target.relative_to(workspace_root).as_posix())
 
     return updated
 
 
-def run_verify() -> tuple[bool, str]:
+def run_verify(workspace_root: Path) -> tuple[bool, str]:
+    env = os.environ.copy()
+    env["FACTORY_WORKSPACE"] = str(workspace_root)
     proc = subprocess.run(
         [str(VERIFY_SCRIPT)],
         cwd=str(ROOT),
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -105,10 +117,10 @@ def run_verify() -> tuple[bool, str]:
     return proc.returncode == 0, output
 
 
-def get_workspace_diff() -> str:
+def get_workspace_diff(workspace_root: Path) -> str:
     proc = subprocess.run(
-        ["git", "diff", "--", "workspace/"],
-        cwd=str(ROOT),
+        ["git", "diff"],
+        cwd=str(workspace_root),
         capture_output=True,
         text=True,
     )
@@ -158,27 +170,38 @@ def write_summary(
     )
 
 
-def build_initial_prompt(spec_path: Path) -> str:
+def build_initial_prompt(spec_path: Path, workspace_root: Path, build_root: Path) -> str:
     spec = spec_path.read_text(encoding="utf-8")
     sections = [f"# Work Order\n{spec}"]
 
-    for path in sorted(WORKSPACE.rglob("*")):
+    for path in sorted(workspace_root.rglob("*")):
         if not path.is_file():
             continue
         resolved = path.resolve()
-        if resolved.is_relative_to(BUILD_ROOT):
+        if resolved.is_relative_to(build_root) or ".git" in resolved.parts:
             continue
-        rel = path.relative_to(ROOT).as_posix()
-        sections.append(f"# Current {rel}\n{path.read_text(encoding='utf-8')}")
+        rel = path.relative_to(workspace_root).as_posix()
+        sections.append(f"# Current workspace/{rel}\n{path.read_text(encoding='utf-8')}")
 
     sections.append("Implement the specification and add comprehensive unit tests.")
     return "\n\n".join(sections) + "\n"
 
 
 def main() -> int:
-    spec_path = (Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SPEC).resolve()
+    parser = argparse.ArgumentParser(description="Closed-loop build-test-critic orchestrator.")
+    parser.add_argument("spec", nargs="?", default=str(DEFAULT_SPEC), help="Path to spec .md file.")
+    parser.add_argument("--workspace", default=str(WORKSPACE), help="Path to target workspace directory.")
+    args = parser.parse_args()
+
+    spec_path = Path(args.spec).resolve()
+    workspace_root = Path(args.workspace).resolve()
+    build_root = (workspace_root / "build").resolve()
+
     if not spec_path.exists():
         print(f"Spec not found: {spec_path}")
+        return 1
+    if not workspace_root.is_dir():
+        print(f"Workspace not found: {workspace_root}")
         return 1
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -188,7 +211,7 @@ def main() -> int:
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": build_initial_prompt(spec_path)},
+        {"role": "user", "content": build_initial_prompt(spec_path, workspace_root, build_root)},
     ]
 
     start_time = time.monotonic()
@@ -233,7 +256,7 @@ def main() -> int:
         (run_dir / f"attempt_{attempt}_response.txt").write_text(response, encoding="utf-8")
         messages.append({"role": "assistant", "content": response})
 
-        updated = extract_and_apply_files(response)
+        updated = extract_and_apply_files(response, workspace_root, build_root)
         if not updated:
             feedback = (
                 "No valid <file path=\"...\"> blocks found for files inside workspace/. "
@@ -245,7 +268,7 @@ def main() -> int:
 
         last_updated = updated
         print(f"  [edit] Updated: {', '.join(updated)}")
-        passed, verify_out = run_verify()
+        passed, verify_out = run_verify(workspace_root)
         (run_dir / f"attempt_{attempt}_verify.txt").write_text(verify_out, encoding="utf-8")
 
         if not passed:
@@ -275,7 +298,7 @@ def main() -> int:
             )
             return 1
 
-        diff_text = get_workspace_diff()
+        diff_text = get_workspace_diff(workspace_root)
         spec_text = spec_path.read_text(encoding="utf-8")
         try:
             approved, verdict = run_critic(spec_text, diff_text, timeout=remaining)

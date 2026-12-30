@@ -67,20 +67,21 @@ def call_ollama(messages: list[dict], timeout: float) -> str:
     return data["message"]["content"]
 
 
-def build_planner_prompt(goal: str) -> str:
-    specs = sorted(SPECS_DIR.glob("*.md"))
+def build_planner_prompt(goal: str, specs_dir: Path, workspace_root: Path, build_root: Path) -> str:
+    specs = sorted(specs_dir.glob("*.md"))
     spec_summaries = []
     for s in specs:
         spec_summaries.append(f"## {s.name}\n{s.read_text(encoding='utf-8')}")
 
     workspace_files = []
-    for path in sorted(WORKSPACE.rglob("*")):
+    for path in sorted(workspace_root.rglob("*")):
         if not path.is_file():
             continue
-        if path.resolve().is_relative_to(BUILD_ROOT):
+        resolved = path.resolve()
+        if resolved.is_relative_to(build_root) or ".git" in resolved.parts:
             continue
-        rel = path.relative_to(ROOT).as_posix()
-        workspace_files.append(f"## {rel}\n{path.read_text(encoding='utf-8')}")
+        rel = path.relative_to(workspace_root).as_posix()
+        workspace_files.append(f"## workspace/{rel}\n{path.read_text(encoding='utf-8')}")
 
     specs_block = "\n\n".join(spec_summaries) if spec_summaries else "(none)"
     ws_block = "\n\n".join(workspace_files) if workspace_files else "(empty)"
@@ -92,7 +93,7 @@ def build_planner_prompt(goal: str) -> str:
     )
 
 
-def extract_and_write_spec(response: str) -> Path | None:
+def extract_and_write_spec(response: str, specs_dir: Path) -> Path | None:
     if response.strip().upper().startswith("GOAL_COMPLETE"):
         return None
 
@@ -106,8 +107,9 @@ def extract_and_write_spec(response: str) -> Path | None:
     if not filename.endswith(".md"):
         filename += ".md"
 
-    target = (SPECS_DIR / filename).resolve()
-    if not target.is_relative_to(SPECS_DIR.resolve()):
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    target = (specs_dir / filename).resolve()
+    if not target.is_relative_to(specs_dir.resolve()):
         raise ValueError(f"Invalid spec filename: {filename}")
     if target.exists():
         raise ValueError(f"Spec already exists: {filename}")
@@ -116,21 +118,27 @@ def extract_and_write_spec(response: str) -> Path | None:
     return target
 
 
-def plan_next(goal: str) -> Path | None:
+def plan_next(goal: str, specs_dir: Path, workspace_root: Path, build_root: Path) -> Path | None:
     messages = [
         {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
-        {"role": "user", "content": build_planner_prompt(goal)},
+        {"role": "user", "content": build_planner_prompt(goal, specs_dir, workspace_root, build_root)},
     ]
     response = call_ollama(messages, timeout=TIMEOUT_SEC)
-    return extract_and_write_spec(response)
+    return extract_and_write_spec(response, specs_dir)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate next spec from a high-level goal.")
     parser.add_argument("goal", help="High-level goal description (or path to a goal .md file).")
+    parser.add_argument("--workspace", default=str(WORKSPACE), help="Path to target workspace directory.")
+    parser.add_argument("--specs", default=str(SPECS_DIR), help="Path to specs directory.")
     parser.add_argument("--run", action="store_true", help="Run orchestrator.py on the generated spec.")
     parser.add_argument("--loop", action="store_true", help="Keep planning and running until GOAL_COMPLETE.")
     args = parser.parse_args()
+
+    workspace_root = Path(args.workspace).resolve()
+    build_root = (workspace_root / "build").resolve()
+    specs_dir = Path(args.specs).resolve()
 
     goal_path = Path(args.goal)
     goal = goal_path.read_text(encoding="utf-8").strip() if goal_path.is_file() else args.goal
@@ -139,7 +147,7 @@ def main() -> int:
     for i in range(1, iterations + 1):
         print(f"\n=== Planner Iteration {i}/{iterations} | Model: {MODEL} ===")
         try:
-            spec_path = plan_next(goal)
+            spec_path = plan_next(goal, specs_dir, workspace_root, build_root)
         except Exception as exc:
             print(f"[ERROR] Planner failed: {exc}")
             return 1
@@ -148,10 +156,13 @@ def main() -> int:
             print("[DONE] Planner reports GOAL_COMPLETE.")
             return 0
 
-        print(f"[SPEC] Generated: {spec_path.relative_to(ROOT)}")
+        print(f"[SPEC] Generated: {spec_path}")
 
         if args.run or args.loop:
-            proc = subprocess.run([sys.executable, str(ORCHESTRATOR), str(spec_path)], cwd=str(ROOT))
+            proc = subprocess.run(
+                [sys.executable, str(ORCHESTRATOR), str(spec_path), "--workspace", str(workspace_root)],
+                cwd=str(ROOT),
+            )
             if proc.returncode != 0:
                 print(f"[STOP] Orchestrator failed on {spec_path.name}.")
                 return proc.returncode

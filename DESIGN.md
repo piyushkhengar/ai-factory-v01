@@ -17,6 +17,6 @@ Build a minimal, local, "dark AI factory" on an Apple Silicon MacBook Pro (M3 Ma
 - `workspace/` — The *only* directory the agent may edit.
 
 ## Guardrails
-- No modifying `factory/`, `Makefile`, or `cpu.h` unless a spec explicitly allows it.
-- Hard max retry budget (e.g., 5 attempts) and timeout (120s) per run.
-- Always run verification before accepting changes.
+- `factory/` and `specs/` are read-only to the coding agent; writes are confined to `--workspace` (excluding `build/`).
+- Hard max retry budget (`MAX_ATTEMPTS = 5`) and wall-clock timeout (`TIMEOUT_SEC = 600`) per run.
+- Always run `verify.sh` and the Critic review pass before accepting changes.

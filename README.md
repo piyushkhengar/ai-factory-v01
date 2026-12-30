@@ -10,19 +10,27 @@ The target domain for this proving ground is retro CPU emulation (starting with 
 - **First-principles learning:** Built incrementally from scratch using local inference (no paid APIs, no model training pipelines) to understand agent orchestration, guardrails, and failure modes firsthand.
 
 ## Project Structure
-- `factory/` — Orchestrator loop, system prompts, and `verify.sh` verification oracle.
+- `factory/` — `planner.py` (goal-to-spec generator), `orchestrator.py` (build–test–critic loop), and `verify.sh` (pass/fail oracle).
 - `specs/` — Structured Markdown work orders defining scope, technical contracts, and acceptance criteria.
-- `workspace/` — Isolated C11 project where the agent writes code and tests.
-- `runs/` — Local flight-recorder logs (prompts, compiler/test outputs, diffs) per run (gitignored).
+- `workspace/` — Isolated target project where the agent writes code and tests (overridable via `--workspace`).
+- `runs/` — Local flight-recorder logs (responses, verify outputs, critic reviews, `summary.json`) per run (gitignored).
 - `DESIGN.md` — Architecture notes and agent guardrails.
 
 ## Roadmap
-1. **Spec & Workspace Foundation** *(current)* — Define the repo boundaries, work order template (`specs/001_move_immediate.md`), starter C11 fixture, and working `verify.sh` pass/fail oracle.
-2. **Local Inference Setup** — Run a pinned open-weight coding model locally (e.g., via Ollama) and benchmark throughput and reliability on C tasks.
-3. **Core Build–Test–Fix Loop** — Implement `factory/orchestrator.py` to read a spec, edit files within `workspace/`, run `verify.sh`, feed errors back into the model, and enforce hard retry and timeout caps.
-4. **Multi-Role Review & Observability** — Add a separate critique pass inspecting the final `git diff` against the spec, plus structured per-run summaries saved to `runs/`.
-5. **Ticket Decomposition & Queue Runner** — Accept one high-level spec, break it into ordered sub-tickets, and execute them autonomously on isolated branches.
+1. **Spec & Workspace Foundation** — Repo boundaries, work order template (`specs/001_move_immediate.md`), starter C11 fixture, and `verify.sh` pass/fail oracle.
+2. **Local Inference Setup** — Pinned open-weight coding model (`qwen3.8:27b`) running locally via Ollama.
+3. **Core Build–Test–Fix Loop** — `factory/orchestrator.py` reads a spec, edits files within `workspace/`, runs `verify.sh`, feeds errors back into the model, and enforces retry/timeout caps.
+4. **Multi-Role Review & Observability** — Separate Critic pass inspecting `git diff` against the spec, plus structured `summary.json` saved to `runs/`.
+5. **Goal-Driven Planner & Decoupled Workspace** — `factory/planner.py` generates incremental specs from a high-level goal (`--run`, `--loop`), with `--workspace` and `--specs` flags to target external repos.
 
-## Running the Verification Oracle
+## Usage
 ```bash
+# Run verification oracle directly
 ./factory/verify.sh
+
+# Run orchestrator on a single spec
+python3 factory/orchestrator.py specs/001_move_immediate.md
+
+# Plan next spec from a goal (and optionally run/loop)
+python3 factory/planner.py "Implement m68k ADDQ and ADDI" --loop
+```
