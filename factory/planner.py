@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -17,7 +18,7 @@ ORCHESTRATOR = ROOT / "factory" / "orchestrator.py"
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL = "qwen3.8:27b"
-TIMEOUT_SEC = 120
+TIMEOUT_SEC = 300
 MAX_SPECS = 10
 
 PLANNER_SYSTEM_PROMPT = """You are a principal systems architect in an automated AI factory.
@@ -53,7 +54,7 @@ Rules:
 def call_ollama(messages: list[dict], timeout: float) -> str:
     payload = {
         "model": MODEL,
-        "stream": False,
+        "stream": True,
         "messages": messages,
     }
     req = urllib.request.Request(
@@ -62,9 +63,29 @@ def call_ollama(messages: list[dict], timeout: float) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    t0 = time.monotonic()
+    chunks = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["message"]["content"]
+        for raw_line in resp:
+            if time.monotonic() - t0 > timeout:
+                raise TimeoutError("timed out")
+            line = raw_line.decode("utf-8").strip()
+            if not line:
+                continue
+            chunk = json.loads(line)
+            msg = chunk.get("message", {})
+            thinking = msg.get("thinking")
+            if thinking:
+                print(thinking, end="", flush=True)
+            content = msg.get("content")
+            if content:
+                print(content, end="", flush=True)
+                chunks.append(content)
+            if chunk.get("done"):
+                break
+    elapsed = time.monotonic() - t0
+    print(f"\n  [ollama] {elapsed:.1f}s")
+    return "".join(chunks)
 
 
 def build_planner_prompt(goal: str, specs_dir: Path, workspace_root: Path, build_root: Path) -> str:
@@ -81,7 +102,11 @@ def build_planner_prompt(goal: str, specs_dir: Path, workspace_root: Path, build
         if resolved.is_relative_to(build_root) or ".git" in resolved.parts:
             continue
         rel = path.relative_to(workspace_root).as_posix()
-        workspace_files.append(f"## workspace/{rel}\n{path.read_text(encoding='utf-8')}")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        workspace_files.append(f"## workspace/{rel}\n{content}")
 
     specs_block = "\n\n".join(spec_summaries) if spec_summaries else "(none)"
     ws_block = "\n\n".join(workspace_files) if workspace_files else "(empty)"
@@ -127,6 +152,16 @@ def plan_next(goal: str, specs_dir: Path, workspace_root: Path, build_root: Path
     return extract_and_write_spec(response, specs_dir)
 
 
+def find_next_uncompleted_spec(specs_dir: Path) -> Path | None:
+    """Return the first .md spec in specs_dir not recorded in .completed."""
+    completed_file = specs_dir / ".completed"
+    completed = set(completed_file.read_text(encoding="utf-8").splitlines()) if completed_file.exists() else set()
+    for spec_path in sorted(specs_dir.glob("*.md")):
+        if spec_path.name not in completed:
+            return spec_path
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate next spec from a high-level goal.")
     parser.add_argument("goal", help="High-level goal description (or path to a goal .md file).")
@@ -146,17 +181,21 @@ def main() -> int:
     iterations = MAX_SPECS if args.loop else 1
     for i in range(1, iterations + 1):
         print(f"\n=== Planner Iteration {i}/{iterations} | Model: {MODEL} ===")
-        try:
-            spec_path = plan_next(goal, specs_dir, workspace_root, build_root)
-        except Exception as exc:
-            print(f"[ERROR] Planner failed: {exc}")
-            return 1
+        spec_path = find_next_uncompleted_spec(specs_dir) if (args.run or args.loop) else None
+        if spec_path is not None:
+            print(f"[SPEC] Resuming unimplemented: {spec_path}")
+        else:
+            try:
+                spec_path = plan_next(goal, specs_dir, workspace_root, build_root)
+            except Exception as exc:
+                print(f"[ERROR] Planner failed: {exc}")
+                return 1
 
-        if spec_path is None:
-            print("[DONE] Planner reports GOAL_COMPLETE.")
-            return 0
+            if spec_path is None:
+                print("[DONE] Planner reports GOAL_COMPLETE.")
+                return 0
 
-        print(f"[SPEC] Generated: {spec_path}")
+            print(f"[SPEC] Generated: {spec_path}")
 
         if args.run or args.loop:
             proc = subprocess.run(

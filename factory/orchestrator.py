@@ -21,7 +21,7 @@ RUNS_DIR = ROOT / "runs"
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL = "qwen3.8:27b"
 MAX_ATTEMPTS = 5
-TIMEOUT_SEC = 600
+TIMEOUT_SEC = 900
 
 # Physical boundary: only files inside workspace/ (excluding workspace/build/) may be written.
 WORKSPACE_ROOT = WORKSPACE.resolve()
@@ -42,6 +42,7 @@ Rules:
 - Keep modules small and cohesive; when a new feature represents a distinct responsibility or an existing file grows large, split it into separate source and test files and update the build configuration as needed.
 - Follow the spec exactly. Code must compile cleanly with -Wall -Wextra -Werror -std=c11.
 - Do not include markdown code fences (```) inside the <file> tags.
+- On follow-up attempts, only output <file> blocks for files you are creating or modifying; omit unchanged files.
 """
 
 CRITIC_SYSTEM_PROMPT = """You are a strict C11 code reviewer in an automated AI factory.
@@ -64,7 +65,7 @@ CHANGES_REQUESTED:
 def call_ollama(messages: list[dict], timeout: float) -> str:
     payload = {
         "model": MODEL,
-        "stream": False,
+        "stream": True,
         "messages": messages,
     }
     req = urllib.request.Request(
@@ -73,9 +74,29 @@ def call_ollama(messages: list[dict], timeout: float) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["message"]["content"]
+    t0 = time.monotonic()
+    chunks = []
+    with urllib.request.urlopen(req, timeout=min(timeout, 120.0)) as resp:
+        for raw_line in resp:
+            if time.monotonic() - t0 > timeout:
+                raise TimeoutError("timed out")
+            line = raw_line.decode("utf-8").strip()
+            if not line:
+                continue
+            chunk = json.loads(line)
+            msg = chunk.get("message", {})
+            thinking = msg.get("thinking")
+            if thinking:
+                print(thinking, end="", flush=True)
+            content = msg.get("content")
+            if content:
+                print(content, end="", flush=True)
+                chunks.append(content)
+            if chunk.get("done"):
+                break
+    elapsed = time.monotonic() - t0
+    print(f"\n  [ollama] {elapsed:.1f}s")
+    return "".join(chunks)
 
 
 def extract_and_apply_files(
@@ -118,6 +139,13 @@ def run_verify(workspace_root: Path) -> tuple[bool, str]:
 
 
 def get_workspace_diff(workspace_root: Path) -> str:
+    # Stage intent-to-add so newly created (untracked) files appear in git diff.
+    subprocess.run(
+        ["git", "add", "-N", "."],
+        cwd=str(workspace_root),
+        capture_output=True,
+        text=True,
+    )
     proc = subprocess.run(
         ["git", "diff"],
         cwd=str(workspace_root),
@@ -157,7 +185,11 @@ def write_summary(
 ) -> None:
     summary = {
         "run_id": run_id,
-        "spec": spec_path.relative_to(ROOT).as_posix(),
+        "spec": (
+            spec_path.relative_to(ROOT).as_posix()
+            if spec_path.is_relative_to(ROOT)
+            else spec_path.as_posix()
+        ),
         "model": MODEL,
         "status": status,
         "attempts": attempts,
@@ -181,7 +213,11 @@ def build_initial_prompt(spec_path: Path, workspace_root: Path, build_root: Path
         if resolved.is_relative_to(build_root) or ".git" in resolved.parts:
             continue
         rel = path.relative_to(workspace_root).as_posix()
-        sections.append(f"# Current workspace/{rel}\n{path.read_text(encoding='utf-8')}")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        sections.append(f"# Current workspace/{rel}\n{content}")
 
     sections.append("Implement the specification and add comprehensive unit tests.")
     return "\n\n".join(sections) + "\n"
@@ -332,6 +368,11 @@ def main() -> int:
                 updated_files=last_updated,
                 critic_verdict=verdict,
             )
+            completed_file = spec_path.parent / ".completed"
+            existing = set(completed_file.read_text(encoding="utf-8").splitlines()) if completed_file.exists() else set()
+            if spec_path.name not in existing:
+                with completed_file.open("a", encoding="utf-8") as f:
+                    f.write(f"{spec_path.name}\n")
             print(f"  [logs] Saved to {run_dir.relative_to(ROOT)}")
             return 0
 
