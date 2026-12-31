@@ -19,7 +19,6 @@ ORCHESTRATOR = ROOT / "factory" / "orchestrator.py"
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL = "qwen3.8:27b"
 TIMEOUT_SEC = 300
-MAX_SPECS = 10
 
 PLANNER_SYSTEM_PROMPT = """You are a principal systems architect in an automated AI factory.
 Given a high-level goal, the list of existing specs, and the current workspace/ files, decide the NEXT small, self-contained incremental work order.
@@ -45,7 +44,10 @@ Target Architecture: <architecture if applicable>
 
 Rules:
 - Pick the next sequential 3-digit number based on existing specs.
-- Keep each spec small enough to be implemented and verified in one orchestrator run.
+- Keep each spec small enough to be implemented and verified in one orchestrator run: target ~50-150 lines of new/modified code and at most 1-2 source files plus 1 test file.
+- Cover at most ONE cohesive capability (e.g., 1-3 closely related functions, endpoints, or handlers) per spec. Never bundle multiple distinct subsystems, modes, or operation families into a single spec.
+- Include at most 3-5 focused unit test cases per spec.
+- Keep the Technical Contract and Acceptance Criteria 100% internally consistent. Never guess or invent unverified constants, schemas, or encodings; if a spec relies on exact values, keep the surface area minimal and verify that every example matches the contract.
 - Keep modules small and cohesive; when a new feature represents a distinct responsibility or an existing file grows large, specify separate source and test files and update the build configuration as needed.
 - Do not repeat work already covered by existing specs.
 """
@@ -178,9 +180,10 @@ def main() -> int:
     goal_path = Path(args.goal)
     goal = goal_path.read_text(encoding="utf-8").strip() if goal_path.is_file() else args.goal
 
-    iterations = MAX_SPECS if args.loop else 1
-    for i in range(1, iterations + 1):
-        print(f"\n=== Planner Iteration {i}/{iterations} | Model: {MODEL} ===")
+    i = 0
+    while True:
+        i += 1
+        print(f"\n=== Planner Iteration {i} | Model: {MODEL} ===")
         spec_path = find_next_uncompleted_spec(specs_dir) if (args.run or args.loop) else None
         if spec_path is not None:
             print(f"[SPEC] Resuming unimplemented: {spec_path}")
@@ -205,6 +208,9 @@ def main() -> int:
             if proc.returncode != 0:
                 print(f"[STOP] Orchestrator failed on {spec_path.name}.")
                 return proc.returncode
+
+        if not args.loop:
+            break
 
     return 0
 
